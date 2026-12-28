@@ -1658,18 +1658,18 @@ PAGE = r"""<!doctype html>
   </div>
 
   <div class="bar">
-    <button type="button" onclick="sendKey('Enter')">↵ 回车</button>
-    <button type="button" onclick="sendKey('BSpace')" title="退格删除字符">⌫ 退格</button>
     <button type="button" onclick="sendKey('Escape')">Esc</button>
-    <button type="button" onclick="sendKey('C-c')">Ctrl+C</button>
-    <button type="button" onclick="sendKey('C-d')">Ctrl+D</button>
     <button type="button" onclick="sendKey('Tab')">Tab</button>
+    <button type="button" onclick="sendKey('BSpace')" title="退格删除字符">⌫ 退格</button>
+    <button type="button" onclick="sendKey('Enter')">↵ 回车</button>
     <button type="button" onclick="sendKey('Up')">↑</button>
     <button type="button" onclick="sendKey('Down')">↓</button>
     <button type="button" onclick="sendKey('Left')">←</button>
     <button type="button" onclick="sendKey('Right')">→</button>
     <button type="button" onclick="scrollHistory('up', 6)" title="向上滚动历史（自动适配 TUI 滚轮 / tmux 回溯）">⇞ 上翻</button>
     <button type="button" onclick="scrollHistory('down', 6)" title="向下滚动历史（自动适配 TUI 滚轮 / tmux 回溯）">⇟ 下翻</button>
+    <button type="button" onclick="sendKey('C-c')">Ctrl+C</button>
+    <button type="button" onclick="sendKey('C-d')">Ctrl+D</button>
   </div>
 
   <form onsubmit="return onSend(event)">

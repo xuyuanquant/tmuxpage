@@ -285,6 +285,25 @@ class TestEntry(unittest.TestCase):
 
     def test_font_controls_present_in_page(self) -> None:
         self.assertIn("BSpace", entry.ALLOWED_KEYS)
+        bar_start = entry.PAGE.index('<div class="bar">')
+        bar_end = entry.PAGE.index("</div>", bar_start)
+        bar_html = entry.PAGE[bar_start:bar_end]
+        expected_order = [
+            "sendKey('Escape')",
+            "sendKey('Tab')",
+            "sendKey('BSpace')",
+            "sendKey('Enter')",
+            "sendKey('Up')",
+            "sendKey('Down')",
+            "sendKey('Left')",
+            "sendKey('Right')",
+            "scrollHistory('up', 6)",
+            "scrollHistory('down', 6)",
+            "sendKey('C-c')",
+            "sendKey('C-d')",
+        ]
+        positions = [bar_html.index(item) for item in expected_order]
+        self.assertEqual(positions, sorted(positions))
         for marker in (
             "sendKey('BSpace')",
             "stepFontSize(-1)",
