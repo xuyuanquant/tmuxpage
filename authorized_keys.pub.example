@@ -1,0 +1,4 @@
+# Authorized public keys for tmuxpage web login (one ecdsa-sha2-nistp256 key per line).
+# Copy this file to authorized_keys.pub and append your own generated public key.
+# Example format:
+# ecdsa-sha2-nistp256 <base64-pubkey-blob> my-phone

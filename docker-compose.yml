@@ -1,0 +1,26 @@
+services:
+  tmuxpage:
+    build: .
+    restart: unless-stopped
+    # Bound to localhost by default. Before exposing externally, enable
+    # authorized_keys.pub (or TMUX_CHAT_TOKEN) and place behind an HTTPS reverse proxy.
+    ports:
+      - "127.0.0.1:${TMUX_CHAT_PORT:-8765}:8765"
+    environment:
+      TMUX_TMPDIR: /host-tmux
+      TMUX_CHAT_HOST: 0.0.0.0
+      TMUX_CHAT_PORT: ${TMUX_CHAT_PORT:-8765}
+      TMUX_CHAT_LINES: ${TMUX_CHAT_LINES:-400}
+      TMUX_SESSION: ${TMUX_SESSION:-}
+      TMUX_CHAT_TOKEN: ${TMUX_CHAT_TOKEN:-}
+      TMUX_CHAT_PUBKEYS: ${TMUX_CHAT_PUBKEYS:-/app/authorized_keys.pub}
+      TMUX_CHAT_SESSION_TTL: ${TMUX_CHAT_SESSION_TTL:-2592000}
+      TMUX_CHAT_TRUST_PROXY: ${TMUX_CHAT_TRUST_PROXY:-}
+    volumes:
+      # Mount the /tmp parent directory instead of /tmp/tmux-1000.
+      # If Docker starts before tmux after a reboot, mounting /tmp/tmux-1000 directly
+      # creates a root-owned 0755 directory and breaks host tmux with "unsafe permissions".
+      - /tmp:/host-tmux:rw
+      # Optional: create authorized_keys.pub as a file first before uncommenting,
+      # otherwise Docker will create an empty directory at that path.
+      # - ./authorized_keys.pub:/app/authorized_keys.pub:ro
