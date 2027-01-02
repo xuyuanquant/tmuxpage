@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -43,8 +44,18 @@ SESSION_COOKIE = "tmux_chat_sid"
 MAX_AUTH_ENTRIES = 1000
 VERIFY_FAIL_WINDOW = 60
 VERIFY_FAIL_MAX = 10
+ACTION_CAPTURE_DELAY = 0.025
+STREAM_ACTIVE_POLL = 0.08
+STREAM_IDLE_POLL = 0.18
+STREAM_IDLE_AFTER = 2.0
+STREAM_HEARTBEAT_INTERVAL = 5.0
+STREAM_ERROR_THROTTLE = 5.0
+STREAM_AUTH_RECHECK = 2.0
+STREAM_TOUCH_INTERVAL = 5.0
+CAPTURE_CACHE_TTL = 0.05
+MAX_SSE_CLIENTS = 32
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
-ALLOWED_KEYS = {"Enter", "BSpace", "Escape", "C-c", "C-d", "Tab", "Up", "Down", "Left", "Right", "BTab", "C-l"}
+ALLOWED_KEYS = {"Enter", "BSpace", "Escape", "C-c", "C-d", "C-s", "Tab", "Up", "Down", "Left", "Right", "BTab", "C-l"}
 
 AUTH_LOCK = threading.Lock()
 _PUBKEY_CACHE: dict[str, object] = {"sig": None, "ever_enabled": False, "keys": [], "last_err": None}
@@ -53,6 +64,14 @@ SESSIONS: dict[str, dict] = {}
 VERIFY_FAILS: dict[str, list[float]] = {}
 ADAPT_LOCK = threading.Lock()
 ADAPTED_SESSIONS: dict[str, float] = {}
+_CAPTURE_SEQ_LOCK = threading.Lock()
+_CAPTURE_SEQ = 0
+_CAPTURE_CACHE_LOCK = threading.Lock()
+CAPTURE_CACHE: dict[str, tuple[float, str, dict | None, str]] = {}
+STREAM_LOCK = threading.Lock()
+STREAM_COND = threading.Condition(STREAM_LOCK)
+SESSION_BUMP: dict[str, int] = {}
+ACTIVE_STREAMS = 0
 _WARNED_XFF_PEERS: set[str] = set()
 _ICON_PNG_CACHE: dict[int, bytes] = {}
 
@@ -763,6 +782,120 @@ def resolve_session(requested: str | None) -> tuple[str | None, list[dict]]:
     return None, []
 
 
+def _next_capture_seq() -> int:
+    global _CAPTURE_SEQ
+    with _CAPTURE_SEQ_LOCK:
+        _CAPTURE_SEQ += 1
+        return _CAPTURE_SEQ
+
+
+def notify_session_activity(session: str) -> None:
+    if not session:
+        return
+    with STREAM_COND:
+        if len(SESSION_BUMP) > 200 and session not in SESSION_BUMP:
+            SESSION_BUMP.clear()
+        SESSION_BUMP[session] = SESSION_BUMP.get(session, 0) + 1
+        STREAM_COND.notify_all()
+
+
+def _is_valid_session_name(name: str) -> bool:
+    return bool(name) and not any(ord(c) < 32 for c in name)
+
+
+def _is_session_missing_error(stderr: str) -> bool:
+    msg = (stderr or "").lower()
+    return any(
+        needle in msg
+        for needle in (
+            "can't find session",
+            "no server running",
+            "no current client",
+            "failed to connect",
+        )
+    )
+
+
+def resolve_target_session(requested: str | None) -> str | None:
+    if requested:
+        return requested if _is_valid_session_name(requested) else None
+    session, _ = resolve_session(None)
+    return session
+
+
+def capture_pane_fast(session: str, max_age: float = 0.0) -> tuple[str, dict | None, str]:
+    if max_age > 0:
+        now = time.monotonic()
+        with _CAPTURE_CACHE_LOCK:
+            cached = CAPTURE_CACHE.get(session)
+            if cached is not None and (now - cached[0]) <= max_age:
+                return cached[1], cached[2], cached[3]
+    target = tmux_target(session)
+    seq = _next_capture_seq()
+    p = subprocess.run(
+        [
+            "tmux",
+            "display-message",
+            "-p",
+            "-t",
+            target,
+            "#{window_width}\t#{window_height}",
+            ";",
+            "capture-pane",
+            "-e",
+            "-p",
+            "-t",
+            target,
+            "-S",
+            f"-{LINES}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        err = (p.stderr or "").strip()
+        if _is_session_missing_error(err):
+            result: tuple[str, dict | None, str] = ("missing", None, f"会话不存在: {session}")
+        else:
+            result = ("error", None, err or "tmux error")
+    else:
+        raw = p.stdout or ""
+        if "\n" in raw:
+            header, body = raw.split("\n", 1)
+        else:
+            header, body = raw, ""
+        parts = header.strip().split("\t", 1)
+        width = _parse_int(parts[0], 0) if parts else 0
+        height = _parse_int(parts[1], 0) if len(parts) > 1 else 0
+        text = body.rstrip("\r\n")
+        text_hash = hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        result = (
+            "ok",
+            {
+                "session": session,
+                "text": text,
+                "hash": text_hash,
+                "width": width,
+                "height": height,
+                "seq": seq,
+            },
+            "",
+        )
+    with _CAPTURE_CACHE_LOCK:
+        if len(CAPTURE_CACHE) > 200 and session not in CAPTURE_CACHE:
+            CAPTURE_CACHE.clear()
+        CAPTURE_CACHE[session] = (time.monotonic(), result[0], result[1], result[2])
+    return result
+
+
+def _capture_after_action(session: str) -> dict | None:
+    notify_session_activity(session)
+    if ACTION_CAPTURE_DELAY > 0:
+        time.sleep(ACTION_CAPTURE_DELAY)
+    status, payload, _ = capture_pane_fast(session)
+    return payload if status == "ok" else None
+
+
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1466,6 +1599,7 @@ PAGE = r"""<!doctype html>
   }
 
   .dialog-wrap {
+    position: relative;
     flex: 1;
     min-height: 0;
     display: flex;
@@ -1505,6 +1639,9 @@ PAGE = r"""<!doctype html>
     padding-top: 0.16em;
     padding-bottom: 0.16em;
   }
+  #screen .ln {
+    min-height: 1.5em;
+  }
 
   .bar {
     flex: 0 0 auto;
@@ -1526,7 +1663,105 @@ PAGE = r"""<!doctype html>
     cursor: pointer;
   }
   .bar button:hover { background: #283040; color: #fff; }
+  .bar button.active { background: #283040; border-color: #3b82f6; color: #fff; }
   .bar button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .history-panel {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    max-height: min(calc(100% - 16px), 360px);
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    background: #161922;
+    border: 1px solid #2f3542;
+    border-radius: 10px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }
+  .history-panel[hidden] { display: none; }
+  .history-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    background: #181b22;
+    border-bottom: 1px solid #262b36;
+  }
+  .history-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e2e8f0;
+  }
+  #history-count {
+    font-size: 11.5px;
+    font-weight: 400;
+    color: #7c8798;
+    margin-left: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .history-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .history-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .history-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: #1e232e;
+    color: #e2e8f0;
+    font-size: 13px;
+    line-height: 1.4;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .history-item:hover, .history-item:active {
+    background: #283040;
+    border-color: #3b82f6;
+  }
+  .history-idx {
+    flex: 0 0 auto;
+    min-width: 18px;
+    color: #7c8798;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    padding-top: 1px;
+  }
+  .history-text {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .history-empty {
+    padding: 18px 12px;
+    text-align: center;
+    color: #7c8798;
+    font-size: 12.5px;
+  }
 
   form {
     flex: 0 0 auto;
@@ -1655,6 +1890,16 @@ PAGE = r"""<!doctype html>
 
   <div class="dialog-wrap">
     <pre id="screen" lang="en">请从左侧选择一个 tmux 会话开始对话。</pre>
+    <div id="history-panel" class="history-panel" hidden>
+      <div class="history-header">
+        <span class="history-title">历史发送 <span id="history-count">0/20</span></span>
+        <div class="history-actions">
+          <button type="button" class="icon-btn" id="btn-clear-history" style="display:none">清空</button>
+          <button type="button" class="icon-btn" id="btn-close-history" title="关闭">✕</button>
+        </div>
+      </div>
+      <div id="history-list" class="history-list"></div>
+    </div>
   </div>
 
   <div class="bar">
@@ -1670,6 +1915,8 @@ PAGE = r"""<!doctype html>
     <button type="button" onclick="scrollHistory('down', 6)" title="向下滚动历史（自动适配 TUI 滚轮 / tmux 回溯）">⇟ 下翻</button>
     <button type="button" onclick="sendKey('C-c')">Ctrl+C</button>
     <button type="button" onclick="sendKey('C-d')">Ctrl+D</button>
+    <button type="button" onclick="sendKey('C-s')">Ctrl+S</button>
+    <button type="button" id="btn-send-history" title="查看最近 20 条历史发送，点击填入编辑框">历史发送</button>
   </div>
 
   <form onsubmit="return onSend(event)">
@@ -1684,6 +1931,8 @@ const token = params.get("token") || "";
 const STORAGE_KEY = "tmux_chat_session";
 const FIT_WIDTH_KEY = "tmux_chat_fit_width";
 const FONT_SIZE_KEY = "tmux_chat_font_size";
+const SEND_HISTORY_KEY = "tmux_chat_send_history";
+const SEND_HISTORY_MAX = 20;
 const FONT_MIN = 9;
 const FONT_MAX = 22;
 
@@ -1699,12 +1948,24 @@ const fitWidthEl = document.getElementById("fit-width");
 const followEl = document.getElementById("follow");
 const msgEl = document.getElementById("msg");
 const sendBtn = document.getElementById("btn-send");
+const historyPanelEl = document.getElementById("history-panel");
+const historyListEl = document.getElementById("history-list");
+const historyCountEl = document.getElementById("history-count");
+const historyBtn = document.getElementById("btn-send-history");
+const clearHistoryBtn = document.getElementById("btn-clear-history");
+const closeHistoryBtn = document.getElementById("btn-close-history");
 
 let sessions = [];
 let currentSession = "";
 let lastText = "";
+let lastHash = "";
+let lastAppliedSeq = 0;
+let renderedLines = [];
 let captureSeq = 0;
 let captureInFlight = false;
+let streamSource = null;
+let streamConnected = false;
+let streamRetryTimer = null;
 let resizeTimer = null;
 let charMeasurer = null;
 let lastScreenWidth = 0;
@@ -1740,6 +2001,83 @@ function setComposerEnabled(enabled) {
   document.querySelectorAll(".bar button").forEach((btn) => {
     btn.disabled = !enabled;
   });
+  if (!enabled) setHistoryOpen(false);
+}
+
+function recordSendHistory(list, text, max = SEND_HISTORY_MAX) {
+  const src = Array.isArray(list) ? list : [];
+  if (typeof text !== "string" || !text.trim()) return src.slice(0, max);
+  const next = [text, ...src.filter((item) => typeof item === "string" && item !== text)];
+  return next.slice(0, max);
+}
+
+function loadSendHistory() {
+  try {
+    const raw = localStorage.getItem(SEND_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => typeof item === "string" && item.trim())
+      .slice(0, SEND_HISTORY_MAX);
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveSendHistory(list) {
+  try {
+    localStorage.setItem(SEND_HISTORY_KEY, JSON.stringify(list.slice(0, SEND_HISTORY_MAX)));
+  } catch (e) {}
+}
+
+let sendHistory = loadSendHistory();
+
+function renderSendHistory() {
+  historyCountEl.textContent = `${sendHistory.length}/${SEND_HISTORY_MAX}`;
+  clearHistoryBtn.style.display = sendHistory.length ? "inline-flex" : "none";
+  historyListEl.replaceChildren();
+  if (!sendHistory.length) {
+    const empty = document.createElement("div");
+    empty.className = "history-empty";
+    empty.textContent = "暂无历史发送记录";
+    historyListEl.appendChild(empty);
+    return;
+  }
+  sendHistory.forEach((text, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "history-item";
+    const idx = document.createElement("span");
+    idx.className = "history-idx";
+    idx.textContent = String(i + 1);
+    const body = document.createElement("span");
+    body.className = "history-text";
+    body.textContent = text;
+    btn.appendChild(idx);
+    btn.appendChild(body);
+    btn.addEventListener("click", () => {
+      msgEl.value = text;
+      if (currentSession) drafts.set(currentSession, text);
+      autoResize();
+      setHistoryOpen(false);
+      msgEl.focus();
+      msgEl.setSelectionRange(text.length, text.length);
+    });
+    historyListEl.appendChild(btn);
+  });
+}
+
+function setHistoryOpen(open) {
+  if (open) {
+    sendHistory = loadSendHistory();
+    renderSendHistory();
+    historyPanelEl.hidden = false;
+    historyBtn.classList.add("active");
+  } else {
+    historyPanelEl.hidden = true;
+    historyBtn.classList.remove("active");
+  }
 }
 
 function autoResize() {
@@ -1921,6 +2259,78 @@ function sgrStyle(st) {
   return css.join(";");
 }
 
+function cloneSgr(st) {
+  return {
+    fg: st.fg,
+    bg: st.bg,
+    bold: st.bold,
+    dim: st.dim,
+    italic: st.italic,
+    underline: st.underline,
+    strike: st.strike,
+    inv: st.inv,
+  };
+}
+
+function sgrKey(st) {
+  return `${st.fg}|${st.bg}|${st.bold ? 1 : 0}${st.dim ? 1 : 0}${st.italic ? 1 : 0}${st.underline ? 1 : 0}${st.strike ? 1 : 0}${st.inv ? 1 : 0}`;
+}
+
+function findHeadShift(prevLines, rawLines, emptyStartKey, maxShift = 20) {
+  if (!prevLines.length || !rawLines.length) return 0;
+  const checkCount = Math.min(3, rawLines.length);
+  const limit = Math.min(maxShift, prevLines.length - checkCount);
+  if (limit < 1) return 0;
+  let hasNonEmpty = false;
+  for (let j = 0; j < checkCount; j++) {
+    if (rawLines[j].length > 0) {
+      hasNonEmpty = true;
+      break;
+    }
+  }
+  if (!hasNonEmpty) return 0;
+  for (let k = 1; k <= limit; k++) {
+    if (prevLines[k].startKey !== emptyStartKey) continue;
+    let matched = true;
+    for (let j = 0; j < checkCount; j++) {
+      if (prevLines[k + j].raw !== rawLines[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return k;
+  }
+  return 0;
+}
+
+function setScreenMessage(msg) {
+  renderedLines = [];
+  lastText = "";
+  lastHash = "";
+  screenEl.textContent = msg;
+}
+
+function renderLineFragment(raw, st) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  ANSI_RE.lastIndex = 0;
+  let m;
+  while ((m = ANSI_RE.exec(raw)) !== null) {
+    if (m.index > last) {
+      appendStyledChunk(frag, raw.slice(last, m.index), sgrStyle(st));
+    }
+    if (m[2] === "m") applySgr(st, m[1]);
+    last = m.index + m[0].length;
+  }
+  if (last < raw.length) {
+    appendStyledChunk(frag, raw.slice(last), sgrStyle(st));
+  }
+  if (frag.childNodes.length === 0) {
+    frag.appendChild(document.createElement("br"));
+  }
+  return frag;
+}
+
 function appendStyledChunk(frag, chunk, cssText) {
   let last = 0;
   BOX_RE.lastIndex = 0;
@@ -1966,23 +2376,49 @@ function renderScreen(text) {
   if (fk !== lastFontKey || !screenEl.style.getPropertyValue("--cw")) {
     measureMetrics();
   }
-  const frag = document.createDocumentFragment();
+  if (renderedLines.length === 0 && screenEl.childNodes.length > 0) {
+    screenEl.textContent = "";
+  }
+  const rawLines = text.split("\n");
   const st = emptySgr();
-  let last = 0;
-  ANSI_RE.lastIndex = 0;
-  let m;
-  while ((m = ANSI_RE.exec(text)) !== null) {
-    if (m.index > last) {
-      appendStyledChunk(frag, text.slice(last, m.index), sgrStyle(st));
+  const emptyKey = sgrKey(st);
+  const shift = findHeadShift(renderedLines, rawLines, emptyKey, 20);
+  if (shift > 0) {
+    for (let k = 0; k < shift; k++) {
+      renderedLines[k].el.remove();
     }
-    if (m[2] === "m") applySgr(st, m[1]);
-    last = m.index + m[0].length;
+    renderedLines.splice(0, shift);
   }
-  if (last < text.length) {
-    appendStyledChunk(frag, text.slice(last), sgrStyle(st));
+  let appendFrag = null;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    const startKey = sgrKey(st);
+    const prev = i < renderedLines.length ? renderedLines[i] : null;
+    if (prev && prev.raw === raw && prev.startKey === startKey) {
+      Object.assign(st, prev.endState);
+      continue;
+    }
+    const frag = renderLineFragment(raw, st);
+    const endState = cloneSgr(st);
+    if (prev) {
+      prev.el.replaceChildren(frag);
+      prev.raw = raw;
+      prev.startKey = startKey;
+      prev.endState = endState;
+    } else {
+      const el = document.createElement("div");
+      el.className = "ln";
+      el.appendChild(frag);
+      if (!appendFrag) appendFrag = document.createDocumentFragment();
+      appendFrag.appendChild(el);
+      renderedLines.push({ el, raw, startKey, endState });
+    }
   }
-  screenEl.textContent = "";
-  screenEl.appendChild(frag);
+  if (appendFrag) screenEl.appendChild(appendFrag);
+  while (renderedLines.length > rawLines.length) {
+    const removed = renderedLines.pop();
+    removed.el.remove();
+  }
 }
 
 async function syncWidth(force = false) {
@@ -2014,8 +2450,10 @@ async function syncWidth(force = false) {
       updateSessionSize(target, d.width, d.height);
       if (target === currentSession) updateHeader();
     }
-    if (target === currentSession) {
-      setTimeout(() => refreshCapture(true), 180);
+    if (d.capture) {
+      applyCapturePayload(target, d.capture);
+    } else if (target === currentSession && !streamConnected) {
+      refreshCapture(true);
     }
     return true;
   } catch (e) {
@@ -2043,8 +2481,10 @@ async function resetWidth() {
       updateSessionSize(target, d.width, d.height);
       if (target === currentSession) updateHeader();
     }
-    if (target === currentSession) {
-      setTimeout(() => refreshCapture(true), 180);
+    if (d.capture) {
+      applyCapturePayload(target, d.capture);
+    } else if (target === currentSession && !streamConnected) {
+      refreshCapture(true);
     }
   } catch (e) {
     console.warn("reset width error", e);
@@ -2201,16 +2641,22 @@ function selectSession(name, closeDrawer = true) {
   }
 
   lastText = "";
+  lastHash = "";
+  lastAppliedSeq = 0;
+  stopStream();
   updateHeader();
   renderSessions();
   if (closeDrawer) setDrawer(false);
 
   if (currentSession) {
-    screenEl.textContent = "加载中...";
-    refreshCapture(true);
+    setScreenMessage("加载中...");
+    startStream();
+    if (typeof EventSource === "undefined") {
+      refreshCapture(true);
+    }
     if (fitWidthEl.checked) armResumeSync();
   } else {
-    screenEl.textContent = "请从左侧选择一个 tmux 会话开始对话。";
+    setScreenMessage("请从左侧选择一个 tmux 会话开始对话。");
   }
 }
 
@@ -2255,48 +2701,121 @@ function scrollScreenToBottom() {
   setTimeout(() => { isAutoScrolling = false; }, 0);
 }
 
+function applyCapturePayload(target, d) {
+  if (!d || target !== currentSession) return;
+  if (d.seq && d.seq < lastAppliedSeq) return;
+  if (d.seq) lastAppliedSeq = d.seq;
+  if (d.width && d.height && updateSessionSize(target, d.width, d.height)) {
+    updateHeader();
+  }
+  if (hadCaptureError) {
+    hadCaptureError = false;
+    resumeRetryUntil = Date.now() + 6000;
+  }
+  if (fitWidthEl.checked && !document.hidden && d.width && Date.now() < resumeRetryUntil) {
+    const m = measureMetrics();
+    if (m && d.width !== m.cols) syncWidth(true);
+  }
+  if (d.unchanged) return;
+  if (d.hash && d.hash === lastHash && d.text === lastText) return;
+  lastHash = d.hash || "";
+  lastText = d.text;
+  renderScreen(d.text || "(空)");
+  if (followEl.checked) {
+    scrollScreenToBottom();
+  } else {
+    lastScrollTop = screenEl.scrollTop;
+  }
+}
+
+function stopStream() {
+  if (streamRetryTimer) {
+    clearTimeout(streamRetryTimer);
+    streamRetryTimer = null;
+  }
+  if (streamSource) {
+    streamSource.close();
+    streamSource = null;
+  }
+  streamConnected = false;
+}
+
+function startStream() {
+  stopStream();
+  if (!currentSession || document.hidden || typeof EventSource === "undefined") return;
+  const target = currentSession;
+  const es = new EventSource(apiUrl("/api/stream", { session: target, fit: fitWidthEl.checked ? "1" : "0" }));
+  streamSource = es;
+  es.onopen = () => {
+    if (es !== streamSource) return;
+    streamConnected = true;
+    hadCaptureError = false;
+  };
+  es.addEventListener("frame", (ev) => {
+    if (es !== streamSource) return;
+    try {
+      applyCapturePayload(target, JSON.parse(ev.data));
+    } catch (e) {}
+  });
+  es.addEventListener("gone", (ev) => {
+    if (es !== streamSource) return;
+    stopStream();
+    let msg = `会话不存在: ${target}`;
+    try {
+      const d = JSON.parse(ev.data);
+      if (d && d.error) msg = d.error;
+    } catch (e) {}
+    setScreenMessage(msg);
+    loadSessions();
+  });
+  es.addEventListener("unauthorized", () => {
+    stopStream();
+    location.reload();
+  });
+  es.onerror = () => {
+    if (es !== streamSource) return;
+    streamConnected = false;
+    hadCaptureError = true;
+    if (typeof EventSource !== "undefined" && es.readyState === EventSource.CLOSED) {
+      console.warn("SSE stream closed, falling back to polling and retrying in 15s");
+      stopStream();
+      streamRetryTimer = setTimeout(() => {
+        streamRetryTimer = null;
+        if (currentSession && !document.hidden && !streamSource) startStream();
+      }, 15000);
+    }
+  };
+}
+
 async function refreshCapture(force = false) {
   if (!currentSession) return;
   if (document.hidden && !force) return;
+  if (!force && streamConnected) return;
   if (captureInFlight && !force) return;
 
   const target = currentSession;
   const seq = ++captureSeq;
   captureInFlight = true;
   try {
-    const r = await fetch(apiUrl("/api/capture", { session: target, fit: fitWidthEl.checked ? "1" : "0" }));
+    const r = await fetch(
+      apiUrl("/api/capture", {
+        session: target,
+        fit: fitWidthEl.checked ? "1" : "0",
+        hash: force ? "" : lastHash,
+      })
+    );
     if (seq !== captureSeq || target !== currentSession) return;
     if (handleUnauthorized(r)) return;
     if (r.status === 404) {
       const err = await r.json().catch(() => ({}));
-      lastText = "";
-      screenEl.textContent = err.error || `会话不存在: ${target}`;
+      setScreenMessage(err.error || `会话不存在: ${target}`);
       loadSessions();
       return;
     }
     if (!r.ok) return;
     const d = await r.json();
     if (seq !== captureSeq || target !== currentSession) return;
-    if (d.width && d.height && updateSessionSize(target, d.width, d.height)) {
-      updateHeader();
-    }
-    if (hadCaptureError) {
-      hadCaptureError = false;
-      resumeRetryUntil = Date.now() + 6000;
-    }
-    if (fitWidthEl.checked && !document.hidden && d.width && Date.now() < resumeRetryUntil) {
-      const m = measureMetrics();
-      if (m && d.width !== m.cols) syncWidth(true);
-    }
-    if (d.text !== lastText) {
-      lastText = d.text;
-      renderScreen(d.text || "(空)");
-      if (followEl.checked) {
-        scrollScreenToBottom();
-      } else {
-        lastScrollTop = screenEl.scrollTop;
-      }
-    }
+    applyCapturePayload(target, d);
   } catch (e) {
     hadCaptureError = true;
   } finally {
@@ -2314,7 +2833,12 @@ async function sendText(text, enter) {
     body: JSON.stringify({ session: target, text, enter, fit: fitWidthEl.checked ? 1 : 0 }),
   });
   if (handleUnauthorized(r)) return;
-  setTimeout(() => refreshCapture(true), 150);
+  const d = await r.json().catch(() => null);
+  if (d && d.capture) {
+    applyCapturePayload(target, d.capture);
+  } else if (!streamConnected) {
+    refreshCapture(true);
+  }
 }
 
 async function sendKey(key) {
@@ -2327,7 +2851,12 @@ async function sendKey(key) {
     body: JSON.stringify({ session: target, key, fit: fitWidthEl.checked ? 1 : 0 }),
   });
   if (handleUnauthorized(r)) return;
-  setTimeout(() => refreshCapture(true), 120);
+  const d = await r.json().catch(() => null);
+  if (d && d.capture) {
+    applyCapturePayload(target, d.capture);
+  } else if (!streamConnected) {
+    refreshCapture(true);
+  }
 }
 
 let lastWheelScrollTs = 0;
@@ -2341,7 +2870,12 @@ async function scrollHistory(dir, lines = 6) {
     body: JSON.stringify({ session: target, dir, lines, fit: fitWidthEl.checked ? 1 : 0 }),
   });
   if (handleUnauthorized(r)) return;
-  setTimeout(() => refreshCapture(true), 80);
+  const d = await r.json().catch(() => null);
+  if (d && d.capture) {
+    applyCapturePayload(target, d.capture);
+  } else if (!streamConnected) {
+    refreshCapture(true);
+  }
 }
 
 screenEl.addEventListener("touchstart", (e) => {
@@ -2398,6 +2932,9 @@ function onSend(e) {
   const text = msgEl.value;
   if (!text) return false;
   sendText(text, true);
+  sendHistory = recordSendHistory(loadSendHistory(), text);
+  saveSendHistory(sendHistory);
+  if (!historyPanelEl.hidden) renderSendHistory();
   msgEl.value = "";
   drafts.set(currentSession, "");
   autoResize();
@@ -2430,6 +2967,7 @@ fitWidthEl.addEventListener("change", () => {
   try { localStorage.setItem(FIT_WIDTH_KEY, fitWidthEl.checked ? "1" : "0"); } catch (e) {}
   if (fitWidthEl.checked) syncWidth(true);
   else resetWidth();
+  if (currentSession && !document.hidden) startStream();
 });
 msgEl.addEventListener("input", () => {
   if (currentSession) drafts.set(currentSession, msgEl.value);
@@ -2439,6 +2977,27 @@ msgEl.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
     e.preventDefault();
     onSend(e);
+  }
+});
+historyBtn.addEventListener("click", () => {
+  setHistoryOpen(historyPanelEl.hidden);
+});
+closeHistoryBtn.addEventListener("click", () => setHistoryOpen(false));
+clearHistoryBtn.addEventListener("click", () => {
+  if (!confirm("确定清空最近 20 条历史发送记录吗？")) return;
+  sendHistory = [];
+  saveSendHistory(sendHistory);
+  renderSendHistory();
+});
+document.addEventListener("click", (e) => {
+  if (historyPanelEl.hidden) return;
+  if (historyPanelEl.contains(e.target) || historyBtn.contains(e.target)) return;
+  setHistoryOpen(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !historyPanelEl.hidden) {
+    e.preventDefault();
+    setHistoryOpen(false);
   }
 });
 
@@ -2523,6 +3082,10 @@ if (window.visualViewport) {
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopStream();
+    return;
+  }
   if (document.visibilityState === "visible") {
     syncViewportHeight();
     setTimeout(syncViewportHeight, 150);
@@ -2530,14 +3093,17 @@ document.addEventListener("visibilitychange", () => {
     if (!currentSession) {
       loadSessions();
     } else {
-      refreshCapture(true);
+      startStream();
+      if (typeof EventSource === "undefined") {
+        refreshCapture(true);
+      }
       if (fitWidthEl.checked) armResumeSync();
     }
   }
 });
 
 loadSessions();
-setInterval(refreshCapture, 500);
+setInterval(() => refreshCapture(false), 500);
 setInterval(loadSessions, 5000);
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -2549,6 +3115,26 @@ if ("serviceWorker" in navigator) {
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 20
+    _COMPRESSIBLE_PREFIXES = (
+        "text/",
+        "application/json",
+        "application/javascript",
+        "application/manifest+json",
+        "image/svg+xml",
+    )
+
+    def _maybe_gzip(self, content_type: str, data: bytes) -> tuple[bytes, bool]:
+        if len(data) < 512:
+            return data, False
+        if not content_type.startswith(self._COMPRESSIBLE_PREFIXES):
+            return data, False
+        ae = self.headers.get("Accept-Encoding", "").lower()
+        if "gzip" not in ae:
+            return data, False
+        return gzip.compress(data, compresslevel=1), True
+
     def _cookie(self, name: str) -> str:
         raw = self.headers.get("Cookie", "")
         if not raw:
@@ -2598,29 +3184,46 @@ class Handler(BaseHTTPRequestHandler):
         cache_control: str = "no-store",
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        payload, zipped = self._maybe_gzip(content_type, data)
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", cache_control)
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(payload)
 
     def _html(self, code: int, html: str) -> None:
         self._raw(code, "text/html; charset=utf-8", html.encode("utf-8"), cache_control="no-store")
 
-    def _json(self, code, obj, cookie: tuple[str, int] | None = None):
+    def _json(
+        self,
+        code,
+        obj,
+        cookie: tuple[str, int] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        payload, zipped = self._maybe_gzip("application/json", body)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if cookie is not None:
             self._set_session_cookie(cookie[0], cookie[1])
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def _read_json(self):
         try:
@@ -2671,24 +3274,166 @@ class Handler(BaseHTTPRequestHandler):
             default_name, sessions = resolve_session(None)
             self._json(200, {"sessions": sessions, "default_session": default_name or ""})
         elif path == "/api/capture":
-            requested = parse_qs(parsed.query).get("session", [""])[0]
-            session, sessions = resolve_session(requested or None)
+            qs = parse_qs(parsed.query)
+            requested = qs.get("session", [""])[0]
+            client_hash = qs.get("hash", [""])[0]
+            session = resolve_target_session(requested or None)
             if session is None:
                 if requested:
                     return self._json(404, {"error": f"会话不存在: {requested}", "session": requested, "text": ""})
                 return self._json(200, {"session": "", "text": "", "empty": True, "width": 0, "height": 0})
-            info = next((s for s in sessions if s["name"] == session), None)
-            width = info["width"] if info else 0
-            height = info["height"] if info else 0
-            if parse_qs(parsed.query).get("fit", [""])[0] == "1":
+            if qs.get("fit", [""])[0] == "1":
                 touch_session_adapted(session)
-            p = subprocess.run(
-                ["tmux", "capture-pane", "-e", "-p", "-t", tmux_target(session), "-S", f"-{LINES}"],
-                capture_output=True,
-                text=True,
-            )
-            text = p.stdout.rstrip("\r\n") if p.returncode == 0 else (p.stderr or "tmux error")
-            self._json(200, {"session": session, "text": text, "width": width, "height": height})
+            status, payload, err = capture_pane_fast(session)
+            if status == "missing":
+                return self._json(404, {"error": err, "session": session, "text": ""})
+            if status != "ok" or payload is None:
+                return self._json(200, {"session": session, "text": err, "width": 0, "height": 0})
+            if client_hash and client_hash == payload["hash"]:
+                return self._json(
+                    200,
+                    {
+                        "session": session,
+                        "unchanged": True,
+                        "hash": payload["hash"],
+                        "width": payload["width"],
+                        "height": payload["height"],
+                        "seq": payload["seq"],
+                    },
+                )
+            self._json(200, payload)
+        elif path == "/api/stream":
+            global ACTIVE_STREAMS
+            qs = parse_qs(parsed.query)
+            requested = qs.get("session", [""])[0]
+            is_fit = qs.get("fit", [""])[0] == "1"
+            session = resolve_target_session(requested or None)
+            if session is None:
+                return self._json(404, {"error": f"会话不存在: {requested}", "session": requested})
+            with STREAM_LOCK:
+                if ACTIVE_STREAMS >= MAX_SSE_CLIENTS:
+                    return self._json(503, {"error": "too many streams"}, extra_headers={"Retry-After": "15"})
+                ACTIVE_STREAMS += 1
+            try:
+                status, payload, err = capture_pane_fast(session)
+                if status == "missing":
+                    return self._json(404, {"error": err, "session": session})
+                use_gzip = "gzip" in self.headers.get("Accept-Encoding", "").lower()
+                zcomp = (
+                    zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS)
+                    if use_gzip
+                    else None
+                )
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("X-Accel-Buffering", "no")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def _write_sse(raw_bytes: bytes) -> None:
+                    out = zcomp.compress(raw_bytes) + zcomp.flush(zlib.Z_SYNC_FLUSH) if zcomp is not None else raw_bytes
+                    self.wfile.write(out)
+                    self.wfile.flush()
+
+                def _emit(event: str, obj: dict) -> None:
+                    _write_sse(f"event: {event}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+                last_hash = ""
+                last_w = -1
+                last_h = -1
+                last_err = ""
+                last_err_ts = 0.0
+                now = time.monotonic()
+                last_change = now
+                last_ping = now
+                last_auth = now
+                last_touch = now
+                if status == "ok" and payload is not None:
+                    last_hash = payload["hash"]
+                    last_w = payload["width"]
+                    last_h = payload["height"]
+                    _emit("frame", payload)
+                else:
+                    last_err = err
+                    last_err_ts = now
+                    _emit("frame", {"session": session, "text": err, "width": 0, "height": 0, "seq": _next_capture_seq()})
+                if is_fit:
+                    touch_session_adapted(session)
+                with STREAM_LOCK:
+                    seen_bump = SESSION_BUMP.get(session, 0)
+
+                while True:
+                    wait_sec = STREAM_ACTIVE_POLL if (time.monotonic() - last_change) < STREAM_IDLE_AFTER else STREAM_IDLE_POLL
+                    deadline = time.monotonic() + wait_sec
+                    woken = False
+                    with STREAM_COND:
+                        while True:
+                            cur_bump = SESSION_BUMP.get(session, 0)
+                            if cur_bump != seen_bump:
+                                seen_bump = cur_bump
+                                woken = True
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            STREAM_COND.wait(timeout=rem)
+                    now = time.monotonic()
+                    if woken:
+                        if ACTION_CAPTURE_DELAY > 0:
+                            time.sleep(min(0.02, ACTION_CAPTURE_DELAY))
+                        last_change = time.monotonic()
+                    if now - last_auth >= STREAM_AUTH_RECHECK:
+                        last_auth = now
+                        if not self._authed():
+                            _emit("unauthorized", {})
+                            break
+                    status, payload, err = capture_pane_fast(session, max_age=0.0 if woken else CAPTURE_CACHE_TTL)
+                    if status == "missing":
+                        _emit("gone", {"error": f"会话不存在: {session}", "session": session})
+                        break
+                    if status == "error":
+                        if err != last_err or (now - last_err_ts) >= STREAM_ERROR_THROTTLE:
+                            last_err = err
+                            last_err_ts = now
+                            last_hash = ""
+                            last_ping = now
+                            _emit(
+                                "frame",
+                                {"session": session, "text": err, "width": 0, "height": 0, "seq": _next_capture_seq()},
+                            )
+                            if is_fit and now - last_touch >= STREAM_TOUCH_INTERVAL:
+                                last_touch = now
+                                touch_session_adapted(session)
+                            continue
+                    elif status == "ok" and payload is not None:
+                        if (payload["hash"], payload["width"], payload["height"]) != (last_hash, last_w, last_h):
+                            last_err = ""
+                            last_hash = payload["hash"]
+                            last_w = payload["width"]
+                            last_h = payload["height"]
+                            last_change = now
+                            last_ping = now
+                            _emit("frame", payload)
+                            if is_fit and now - last_touch >= STREAM_TOUCH_INTERVAL:
+                                last_touch = now
+                                touch_session_adapted(session)
+                            continue
+                    if now - last_ping >= STREAM_HEARTBEAT_INTERVAL:
+                        last_ping = now
+                        _write_sse(b": ping\n\n")
+                        if is_fit and now - last_touch >= STREAM_TOUCH_INTERVAL:
+                            last_touch = now
+                            touch_session_adapted(session)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+            finally:
+                with STREAM_LOCK:
+                    ACTIVE_STREAMS = max(0, ACTIVE_STREAMS - 1)
         else:
             self._json(404, {"error": "not found"})
 
@@ -2739,7 +3484,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid json"})
         if path == "/api/send":
             requested = data.get("session", "")
-            session, _ = resolve_session(requested or None)
+            session = resolve_target_session(requested or None)
             if session is None:
                 return self._json(404, {"error": "session not found"})
             target = tmux_target(session)
@@ -2754,7 +3499,10 @@ class Handler(BaseHTTPRequestHandler):
                     text=True,
                 )
                 if p.returncode != 0:
-                    return self._json(500, {"error": p.stderr.strip() or "tmux send-keys failed"})
+                    err = p.stderr.strip() or "tmux send-keys failed"
+                    if _is_session_missing_error(err):
+                        return self._json(404, {"error": "session not found"})
+                    return self._json(500, {"error": err})
             if data.get("enter", True):
                 p = subprocess.run(
                     ["tmux", "send-keys", "-t", target, "Enter"],
@@ -2762,13 +3510,20 @@ class Handler(BaseHTTPRequestHandler):
                     text=True,
                 )
                 if p.returncode != 0:
-                    return self._json(500, {"error": p.stderr.strip() or "tmux send-keys failed"})
+                    err = p.stderr.strip() or "tmux send-keys failed"
+                    if _is_session_missing_error(err):
+                        return self._json(404, {"error": "session not found"})
+                    return self._json(500, {"error": err})
             if data.get("fit"):
                 touch_session_adapted(session)
-            self._json(200, {"ok": True, "session": session})
+            resp = {"ok": True, "session": session}
+            cap = _capture_after_action(session)
+            if cap is not None:
+                resp["capture"] = cap
+            self._json(200, resp)
         elif path == "/api/key":
             requested = data.get("session", "")
-            session, _ = resolve_session(requested or None)
+            session = resolve_target_session(requested or None)
             if session is None:
                 return self._json(404, {"error": "session not found"})
             key = data.get("key", "")
@@ -2779,14 +3534,21 @@ class Handler(BaseHTTPRequestHandler):
                     text=True,
                 )
                 if p.returncode != 0:
-                    return self._json(500, {"error": p.stderr.strip() or "tmux send-keys failed"})
+                    err = p.stderr.strip() or "tmux send-keys failed"
+                    if _is_session_missing_error(err):
+                        return self._json(404, {"error": "session not found"})
+                    return self._json(500, {"error": err})
                 if data.get("fit"):
                     touch_session_adapted(session)
-                return self._json(200, {"ok": True, "session": session})
+                resp = {"ok": True, "session": session}
+                cap = _capture_after_action(session)
+                if cap is not None:
+                    resp["capture"] = cap
+                return self._json(200, resp)
             self._json(400, {"error": "key not allowed"})
         elif path == "/api/scroll":
             requested = data.get("session", "")
-            session, _ = resolve_session(requested or None)
+            session = resolve_target_session(requested or None)
             if session is None:
                 return self._json(404, {"error": "session not found"})
             direction = data.get("dir", "")
@@ -2797,13 +3559,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "invalid lines"})
             ok, mode, err = scroll_pane(session, direction, lines)
             if not ok:
+                if _is_session_missing_error(err):
+                    return self._json(404, {"error": "session not found"})
                 return self._json(500, {"error": err})
             if data.get("fit"):
                 touch_session_adapted(session)
-            return self._json(200, {"ok": True, "session": session, "dir": direction, "mode": mode})
+            resp = {"ok": True, "session": session, "dir": direction, "mode": mode}
+            cap = _capture_after_action(session)
+            if cap is not None:
+                resp["capture"] = cap
+            return self._json(200, resp)
         elif path == "/api/resize":
             requested = data.get("session", "")
-            session, _ = resolve_session(requested or None)
+            session = resolve_target_session(requested or None)
             if session is None:
                 return self._json(404, {"error": "session not found"})
             target = tmux_target(session)
@@ -2815,7 +3583,10 @@ class Handler(BaseHTTPRequestHandler):
                     text=True,
                 )
                 if p.returncode != 0:
-                    return self._json(500, {"error": p.stderr.strip() or "tmux reset size failed"})
+                    err = p.stderr.strip() or "tmux reset size failed"
+                    if _is_session_missing_error(err):
+                        return self._json(404, {"error": "session not found"})
+                    return self._json(500, {"error": err})
                 clear_session_adapted(session)
             else:
                 cols = data.get("cols")
@@ -2829,10 +3600,20 @@ class Handler(BaseHTTPRequestHandler):
                     cmd.extend(["-y", str(rows)])
                 p = subprocess.run(cmd, capture_output=True, text=True)
                 if p.returncode != 0:
-                    return self._json(500, {"error": p.stderr.strip() or "tmux resize failed"})
+                    err = p.stderr.strip() or "tmux resize failed"
+                    if _is_session_missing_error(err):
+                        return self._json(404, {"error": "session not found"})
+                    return self._json(500, {"error": err})
                 mark_session_adapted(session)
-            w, h = get_window_size(target)
-            self._json(200, {"ok": True, "session": session, "width": w, "height": h, "reset": reset})
+            cap = _capture_after_action(session)
+            if cap is not None:
+                w, h = cap["width"], cap["height"]
+            else:
+                w, h = get_window_size(target)
+            resp = {"ok": True, "session": session, "width": w, "height": h, "reset": reset}
+            if cap is not None:
+                resp["capture"] = cap
+            self._json(200, resp)
         else:
             self._json(404, {"error": "not found"})
 

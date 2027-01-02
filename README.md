@@ -7,9 +7,9 @@ A lightweight, single-file, zero-dependency Python 3 web UI for viewing and cont
 ## Features
 
 - **Two-Pane Layout**: Left sidebar lists and filters live `tmux` sessions (attached/online status, window count, active command); main pane renders the selected session.
-- **Full ANSI Color Rendering**: Polls `tmux capture-pane -e` every 500ms and renders ANSI 16/256/24-bit TrueColor styles cleanly.
-- **Mobile-First Composer & Quick Keys**: Multi-line input box (no accidental send on mobile Enter/IME/dictation), font size controls (`A-` / `A+`), and quick keys (`Esc`, `Tab`, `Backspace`, `Enter`, `↑`, `↓`, `←`, `→`, `Ctrl+C`, `Ctrl+D`).
-- **Smart Width Adaptation & Auto Release**: Resizes the active `tmux` window to fit your browser viewport (`tmux resize-window -x`). Switching sessions or toggling fit-width off restores desktop sizing immediately; when backgrounded or closed, ownership is released automatically after ~30 seconds.
+- **Real-Time Streaming & Full ANSI Color Rendering**: Renders ANSI 16/256/24-bit TrueColor styles from `tmux capture-pane -e`, pushing updates over SSE (`/api/stream`) with streaming gzip compression, automatic polling fallback/retry on disconnect or stream cap, and line-by-line diff DOM rendering.
+- **Mobile-First Composer, Quick Keys & Send History**: Multi-line input box (no accidental send on mobile Enter/IME/dictation), font size controls (`A-` / `A+`), quick keys (`Esc`, `Tab`, `Backspace`, `Enter`, `↑`, `↓`, `←`, `→`, `Ctrl+C`, `Ctrl+D`, `Ctrl+S`), and a global 20-item send history picker (click to populate the composer).
+- **Smart Width Adaptation & Auto Release**: Resizes the active `tmux` window to fit your browser viewport (`tmux resize-window -x`). Switching sessions or toggling fit-width off restores desktop sizing immediately; when backgrounded or closed, ownership is released automatically after ~30–35 seconds (~30–40 seconds on silent network drops).
 - **Smart History Scrolling**: `PageUp` / `PageDown` buttons plus desktop boundary wheel passthrough, supporting both TUI SGR/X10 mouse wheel events and `tmux copy-mode`.
 - **Passwordless ECDSA P-256 WebCrypto Login**: Drop an `authorized_keys.pub` file (`ecdsa-sha2-nistp256`) to enable challenge-response authentication. Your private key never leaves the browser and can be remembered as a non-extractable `CryptoKey` in IndexedDB.
 - **Built-in Frameless PWA**: Serves `/manifest.webmanifest`, pass-through `/sw.js`, and pure-stdlib generated PNG/SVG icons (`180` / `192` / `512`) with `standalone` + `window-controls-overlay` display.

@@ -39,6 +39,7 @@ class TestEntry(unittest.TestCase):
         entry.SESSIONS.clear()
         entry.CHALLENGES.clear()
         entry.VERIFY_FAILS.clear()
+        entry.CAPTURE_CACHE.clear()
 
     def tearDown(self) -> None:
         entry.AUTH_PUBKEYS_FILE = self._orig_file
@@ -49,6 +50,7 @@ class TestEntry(unittest.TestCase):
         entry.SESSIONS.clear()
         entry.CHALLENGES.clear()
         entry.VERIFY_FAILS.clear()
+        entry.CAPTURE_CACHE.clear()
 
     def test_raw_ecdsa_to_der_high_bit_padding(self) -> None:
         r = bytes([0x80]) + b"\x01" * 31
@@ -285,6 +287,7 @@ class TestEntry(unittest.TestCase):
 
     def test_font_controls_present_in_page(self) -> None:
         self.assertIn("BSpace", entry.ALLOWED_KEYS)
+        self.assertIn("C-s", entry.ALLOWED_KEYS)
         bar_start = entry.PAGE.index('<div class="bar">')
         bar_end = entry.PAGE.index("</div>", bar_start)
         bar_html = entry.PAGE[bar_start:bar_end]
@@ -301,6 +304,8 @@ class TestEntry(unittest.TestCase):
             "scrollHistory('down', 6)",
             "sendKey('C-c')",
             "sendKey('C-d')",
+            "sendKey('C-s')",
+            'id="btn-send-history"',
         ]
         positions = [bar_html.index(item) for item in expected_order]
         self.assertEqual(positions, sorted(positions))
@@ -335,6 +340,12 @@ class TestEntry(unittest.TestCase):
             "screenEl.scrollHeight > screenEl.clientHeight + 2",
             "function applySgr(",
             "function ansi256(",
+            "SEND_HISTORY_KEY",
+            "SEND_HISTORY_MAX = 20",
+            'id="history-panel"',
+            "function recordSendHistory(",
+            "EventSource.CLOSED",
+            "streamRetryTimer",
         ):
             self.assertIn(marker, entry.PAGE)
         self.assertNotIn("btn-font-size", entry.PAGE)
@@ -342,6 +353,47 @@ class TestEntry(unittest.TestCase):
         self.assertNotIn('visibilityState === "hidden"', entry.PAGE)
         self.assertNotIn('rawParams.replace(/:/g, ";")', entry.PAGE)
         self.assertIn('tokens[i].split(":")', entry.PAGE)
+
+    def test_record_send_history_js(self) -> None:
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        fn_src = entry.PAGE[
+            entry.PAGE.index("function recordSendHistory(") : entry.PAGE.index("function loadSendHistory(")
+        ]
+        js = (
+            "const SEND_HISTORY_MAX = 20;\n"
+            + fn_src
+            + r"""
+const assert = require("assert");
+let h = [];
+h = recordSendHistory(h, "first");
+h = recordSendHistory(h, "second");
+assert.deepStrictEqual(h, ["second", "first"]);
+
+h = recordSendHistory(h, "first");
+assert.deepStrictEqual(h, ["first", "second"]);
+
+assert.deepStrictEqual(recordSendHistory(h, ""), ["first", "second"]);
+assert.deepStrictEqual(recordSendHistory(h, "   \n\t "), ["first", "second"]);
+
+const multiline = "  line1\nline2  ";
+h = recordSendHistory(h, multiline);
+assert.strictEqual(h[0], multiline);
+
+let many = [];
+for (let i = 1; i <= 25; i++) {
+  many = recordSendHistory(many, "msg-" + i);
+}
+assert.strictEqual(many.length, 20);
+assert.strictEqual(many[0], "msg-25");
+assert.strictEqual(many[19], "msg-6");
+console.log("ok");
+"""
+        )
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stdout.strip(), "ok")
 
     def test_apply_sgr_subparams(self) -> None:
         import shutil
@@ -494,6 +546,272 @@ console.log("node applySgr OK");
             self.assertNotIn("t2", entry.ADAPTED_SESSIONS)
         finally:
             entry.ADAPTED_SESSIONS.clear()
+
+    def test_capture_pane_fast_parsing_and_missing(self) -> None:
+        ok_proc = subprocess.CompletedProcess([], 0, "120\t40\n\nline1\nline2\n", "")
+        with mock.patch("entry.subprocess.run", return_value=ok_proc) as mrun:
+            status, payload, err = entry.capture_pane_fast("dev")
+        self.assertEqual(status, "ok")
+        self.assertEqual(err, "")
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertEqual(payload["session"], "dev")
+        self.assertEqual(payload["width"], 120)
+        self.assertEqual(payload["height"], 40)
+        self.assertEqual(payload["text"], "\nline1\nline2")
+        self.assertEqual(len(payload["hash"]), 16)
+        self.assertIsInstance(payload["seq"], int)
+        cmd = mrun.call_args.args[0]
+        self.assertIn(";", cmd)
+        self.assertIn("capture-pane", cmd)
+
+        miss_proc = subprocess.CompletedProcess([], 1, "", "can't find session: nope\n")
+        with mock.patch("entry.subprocess.run", return_value=miss_proc):
+            status, payload, err = entry.capture_pane_fast("nope")
+        self.assertEqual(status, "missing")
+        self.assertIsNone(payload)
+        self.assertIn("nope", err)
+
+        nosrv_proc = subprocess.CompletedProcess([], 1, "", "no server running on /tmp/tmux-1000/default\n")
+        with mock.patch("entry.subprocess.run", return_value=nosrv_proc):
+            status, payload, _ = entry.capture_pane_fast("nosrv")
+        self.assertEqual(status, "missing")
+        self.assertIsNone(payload)
+
+        # Shared cache hit avoids spawning tmux again within max_age
+        with mock.patch("entry.subprocess.run", return_value=ok_proc) as mrun:
+            s1, p1, _ = entry.capture_pane_fast("cached", max_age=0.5)
+            s2, p2, _ = entry.capture_pane_fast("cached", max_age=0.5)
+        self.assertEqual(s1, "ok")
+        self.assertEqual(s2, "ok")
+        self.assertEqual(p1, p2)
+        self.assertEqual(mrun.call_count, 1)
+
+    def test_http_gzip_and_capture_hash_unchanged(self) -> None:
+        import gzip
+
+        entry._KEY_AUTH_DISABLED = True
+        entry.TOKEN = ""
+        long_text = "\n".join(f"line {i}: hello world from tmuxpage" for i in range(60))
+        fake_payload = {
+            "session": "s1",
+            "text": long_text,
+            "hash": "0123456789abcdef",
+            "width": 100,
+            "height": 40,
+            "seq": 42,
+        }
+        srv = entry.ThreadingHTTPServer(("127.0.0.1", 0), entry.Handler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with mock.patch("entry.capture_pane_fast", return_value=("ok", fake_payload, "")):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/capture?session=s1",
+                    headers={"Accept-Encoding": "gzip"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                    data = json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+                self.assertEqual(data["hash"], "0123456789abcdef")
+                self.assertEqual(data["text"], long_text)
+
+                req_same = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/capture?session=s1&hash=0123456789abcdef",
+                    headers={"Accept-Encoding": "gzip"},
+                )
+                with urllib.request.urlopen(req_same, timeout=5) as resp:
+                    same_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(same_data.get("unchanged"))
+                self.assertNotIn("text", same_data)
+                self.assertEqual(same_data["hash"], "0123456789abcdef")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sse_stream_and_action_inline_capture(self) -> None:
+        entry._KEY_AUTH_DISABLED = True
+        entry.TOKEN = ""
+        state = {"n": 1}
+
+        def fake_capture(session: str, max_age: float = 0.0):
+            n = state["n"]
+            return (
+                "ok",
+                {
+                    "session": session,
+                    "text": f"frame-{n}",
+                    "hash": f"hash-{n:011d}",
+                    "width": 80,
+                    "height": 24,
+                    "seq": n,
+                },
+                "",
+            )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["tmux", "send-keys"]:
+                state["n"] = 2
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        srv = entry.ThreadingHTTPServer(("127.0.0.1", 0), entry.Handler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with (
+                mock.patch.object(entry, "ACTION_CAPTURE_DELAY", 0),
+                mock.patch.object(entry, "STREAM_ACTIVE_POLL", 0.05),
+                mock.patch.object(entry, "STREAM_IDLE_POLL", 0.05),
+                mock.patch("entry.capture_pane_fast", side_effect=fake_capture),
+                mock.patch("entry.subprocess.run", side_effect=fake_run),
+            ):
+                resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream?session=s1", timeout=5)
+                try:
+                    self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                    self.assertEqual(resp.headers.get("X-Accel-Buffering"), "no")
+                    first_ev = resp.readline().decode("utf-8").strip()
+                    first_data = resp.readline().decode("utf-8").strip()
+                    _ = resp.readline()
+                    self.assertEqual(first_ev, "event: frame")
+                    self.assertEqual(json.loads(first_data[len("data: "):])["text"], "frame-1")
+
+                    key_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/key",
+                        data=json.dumps({"session": "s1", "key": "Enter"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(key_req, timeout=5) as kresp:
+                        kdata = json.loads(kresp.read().decode("utf-8"))
+                    self.assertTrue(kdata["ok"])
+                    self.assertEqual(kdata["capture"]["text"], "frame-2")
+
+                    second_ev = resp.readline().decode("utf-8").strip()
+                    second_data = resp.readline().decode("utf-8").strip()
+                    self.assertEqual(second_ev, "event: frame")
+                    self.assertEqual(json.loads(second_data[len("data: "):])["text"], "frame-2")
+                finally:
+                    resp.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sse_stream_gzip_error_gone_unauth_and_503(self) -> None:
+        import zlib
+
+        entry._KEY_AUTH_DISABLED = True
+        entry.TOKEN = ""
+        srv = entry.ThreadingHTTPServer(("127.0.0.1", 0), entry.Handler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1) Streaming gzip + error frame emission + gone termination
+            seq_iter = iter([
+                ("ok", {"session": "s1", "text": "hello", "hash": "h1", "width": 80, "height": 24, "seq": 1}, ""),
+                ("error", None, "socket permission denied"),
+                ("missing", None, "会话不存在: s1"),
+            ])
+
+            def next_cap(session: str, max_age: float = 0.0):
+                return next(seq_iter, ("missing", None, "会话不存在: s1"))
+
+            with (
+                mock.patch.object(entry, "ACTION_CAPTURE_DELAY", 0),
+                mock.patch.object(entry, "STREAM_ACTIVE_POLL", 0.02),
+                mock.patch.object(entry, "STREAM_IDLE_POLL", 0.02),
+                mock.patch("entry.capture_pane_fast", side_effect=next_cap),
+            ):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/stream?session=s1",
+                    headers={"Accept-Encoding": "gzip"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                    self.assertEqual(resp.headers.get("Vary"), "Accept-Encoding")
+                    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    raw = dec.decompress(resp.read()) + dec.flush()
+                text = raw.decode("utf-8")
+                self.assertIn("event: frame", text)
+                self.assertIn("hello", text)
+                self.assertIn("socket permission denied", text)
+                self.assertIn("event: gone", text)
+
+            # 2) Auth revocation emits event: unauthorized and closes stream
+            authed_flag = {"ok": True}
+
+            def fake_authed(self_handler):
+                return authed_flag["ok"]
+
+            def ok_cap(session: str, max_age: float = 0.0):
+                if not authed_flag["ok"]:
+                    return ("ok", {"session": session, "text": "ok", "hash": "h1", "width": 80, "height": 24, "seq": 1}, "")
+                authed_flag["ok"] = False
+                return ("ok", {"session": session, "text": "ok", "hash": "h1", "width": 80, "height": 24, "seq": 1}, "")
+
+            with (
+                mock.patch.object(entry, "ACTION_CAPTURE_DELAY", 0),
+                mock.patch.object(entry, "STREAM_ACTIVE_POLL", 0.02),
+                mock.patch.object(entry, "STREAM_IDLE_POLL", 0.02),
+                mock.patch.object(entry, "STREAM_AUTH_RECHECK", 0.0),
+                mock.patch.object(entry.Handler, "_authed", fake_authed),
+                mock.patch("entry.capture_pane_fast", side_effect=ok_cap),
+            ):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream?session=s1", timeout=5) as resp:
+                    text = resp.read().decode("utf-8")
+                self.assertIn("event: frame", text)
+                self.assertIn("event: unauthorized", text)
+
+            # 3) MAX_SSE_CLIENTS returns 503 with Retry-After
+            with mock.patch.object(entry, "ACTIVE_STREAMS", entry.MAX_SSE_CLIENTS):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream?session=s1", timeout=5)
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(ctx.exception.headers.get("Retry-After"), "15")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_line_diff_helpers_js(self) -> None:
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        js = (
+            entry.PAGE[entry.PAGE.index("function emptySgr(") : entry.PAGE.index("function applySgr(")]
+            + "\n"
+            + entry.PAGE[entry.PAGE.index("function cloneSgr(") : entry.PAGE.index("function setScreenMessage(")]
+            + r"""
+const assert = require("assert");
+const eKey = sgrKey(emptySgr());
+const st = emptySgr();
+st.fg = "rgb(1,2,3)";
+assert.notStrictEqual(sgrKey(st), eKey);
+const cp = cloneSgr(st);
+cp.fg = "";
+assert.strictEqual(st.fg, "rgb(1,2,3)");
+
+const mk = (raw, startKey = eKey) => ({ raw, startKey });
+const prev = [mk("a"), mk("b"), mk("c"), mk("d"), mk("e"), mk("f")];
+assert.strictEqual(findHeadShift(prev, ["b", "c", "d", "e", "f", "g"], eKey, 20), 1);
+assert.strictEqual(findHeadShift(prev, ["d", "e", "f", "g"], eKey, 20), 3);
+assert.strictEqual(findHeadShift(prev, ["x", "y", "z"], eKey, 20), 0);
+
+const blanks = [mk(""), mk(""), mk(""), mk(""), mk("z")];
+assert.strictEqual(findHeadShift(blanks, ["", "", "", "z"], eKey, 20), 0);
+
+const colored = [mk("a"), mk("b", "DIFF"), mk("c"), mk("d"), mk("e")];
+assert.strictEqual(findHeadShift(colored, ["b", "c", "d", "e"], eKey, 20), 0);
+console.log("ok");
+"""
+        )
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stdout.strip(), "ok")
 
 
 if __name__ == "__main__":
